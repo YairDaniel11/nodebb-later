@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         שליחה מאוחר יותר - פורומי נודביבי
 // @namespace    nodebb-later
-// @version      1.6
+// @version      1.7
 // @description  תזמון נושאים ותגובות בפורום, עם רשימת ממתינים
 // @match        https://mitmachim.top/*
 // @match        https://otzaria.org/forum*
@@ -128,12 +128,43 @@ const typeOf = t => (/^\s*([^|]{1,40}?)\s+\|\s/.exec(t || '') || [])[1] || '';
 const bare = t => String(t || '').replace(/^\s*[^|]{1,40}?\s+\|\s+/, '');
 const once = t => { let x = String(t || ''); while (typeOf(x) && typeOf(bare(x)) === typeOf(x)) x = bare(x); return x; };
 
+/* ---------- מי שולח, כשהפוסט נמצא בשני מחשבים (רק בתוסף, וכשהסנכרון פועל) ----------
+   לכל פוסט יש מחשב אחד אחראי, והוא שולח בשעה שנקבעה. מחשב אחר נכנס רק 5 דקות אחריה, ורק אם הפוסט לא נמצא בפורום.
+   מאותו רגע הזמן מחולק לפרקים של 2 דקות לפי שעון הפורום: זוגיים לאחראי, אי זוגיים לאחרים. כך שניים לא שולחים יחד. */
+const SYN = { on: false, dev: '', devs: [], own: new Map(), gap: null, skew: 0, err: '' };
+const TURN = 2 * MIN;
+const settled = () => !SYN.gap || Date.now() - SYN.gap.to > (SYN.devs.length > 1 ? 2 * MIN : 20e3);
+const myTurn = j => {
+  if (!j.syn) return true;
+  if (!settled()) return false; // אחרי הדלקה: קודם מקבלים מה שהשתנה במחשב השני
+  if (SYN.devs.length < 2) return true;
+  const t = Date.now() + SYN.skew, own = SYN.own.get(j.id) === SYN.dev;
+  const due = j.at && !(j.push && j.push.t < j.at) ? j.at : j.push ? j.push.t : 0;
+  if (own && t < due + 4 * MIN) return true;
+  if ((!own && t < due + 5 * MIN) || t % TURN > MIN) return false;
+  const n = Math.floor(t / TURN), others = SYN.devs.length - 1;
+  return own ? n % 2 === 0 : n % 2 === 1 && (others === 1 || ((n - 1) / 2) % SYN.devs.length === SYN.devs.indexOf(SYN.dev));
+};
+const hash = s => {
+  let a = 0xdeadbeef, b = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909); b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+};
+
 /* ---------- שליחה ---------- */
 let tell = () => {};
+let away = async () => {};
+let gate = async () => {}; // הפורום ענה בדף אימות: פותחים אותו כדף רגיל
+const gates = new Map(); // כתובת הפורום -> מתי ביקש אימות
 const getJson = async url => {
   const r = await http(url, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(25e3) });
-  if (!r.ok) throw Object.assign(new Error('http ' + r.status), { status: r.status });
-  return r.json();
+  // דף במקום נתונים: זה מסך האימות, ולא הפורום
+  if (!r.ok) throw Object.assign(new Error('http ' + r.status), { status: r.status, check: [401, 403, 429, 503].includes(r.status) && /html/.test(r.headers.get('content-type') || '') });
+  const d = Date.parse(r.headers.get('date'));
+  if (d) SYN.skew = d + 500 - Date.now();
+  const text = await r.text();
+  try { return JSON.parse(text); } catch (e) { throw Object.assign(new Error('not json'), { check: true }); }
 };
 
 // האם הפוסט כבר נמצא בפורום? פוסט, false, או null כשאי אפשר לדעת
@@ -145,6 +176,27 @@ async function find(job, since) {
     for (const p of near) {
       const raw = await getJson(`${job.base}/api/v3/posts/${p.pid}/raw`);
       if (raw.response.content.trim() === job.data.content.trim()) return p;
+    }
+    return false;
+  } catch (e) { return null; }
+}
+
+// פוסט מסונכרן: האם הוא, או גרסה קודמת שלו, כבר בפורום? null כשאי אפשר לדעת
+async function elsewhere(job) {
+  try {
+    const list = await getJson(`${job.base}/api/user/${encodeURIComponent(job.slug)}/posts`);
+    const { tid } = job.data, since = (job.born || job.at || Date.now()) - 10 * MIN;
+    const near = list.posts.filter(p => p.timestamp > since && (tid ? String(p.tid) === String(tid) : p.isMainPost !== false && p.isMainPost !== 0)).slice(0, 10);
+    const known = (await all(job.base)).map(j => j.url || '');
+    for (const p of near) {
+      const c = (await getJson(`${job.base}/api/v3/posts/${p.pid}/raw`)).response.content.trim();
+      if (c === job.data.content.trim()) return { same: p };
+      if ((job.olds || []).includes(hash(c))) return { old: p };
+    }
+    const g = SYN.gap; // המחשב היה כבוי, ואולי גרסה שלא ראינו יצאה ממחשב אחר
+    if (g && g.from && SYN.devs.length > 1 && job.syn.m < g.from) {
+      const p = near.find(x => x.timestamp > g.from && x.timestamp < g.to + 2 * MIN && !known.some(u => u.endsWith('/post/' + x.pid) || u.includes('/topic/' + x.tid)));
+      if (p) return { other: p };
     }
     return false;
   } catch (e) { return null; }
@@ -208,12 +260,23 @@ async function run(base, id) {
   const back = was === 'sending' ? (job.tried ? 'sending' : job.at ? 'wait' : 'held') : was;
 
   let cfg;
-  try { cfg = await getJson(base + '/api/config'); } catch (e) { /* אין חיבור */ }
+  try { cfg = await getJson(base + '/api/config'); if (gates.delete(base)) await gate(base, true); } catch (e) {
+    if (e.check) {
+      if (!gates.has(base)) gates.set(base, now);
+      await put({ state: push ? 'wait' : back, push, note: 'הפורום מבקש לאמת את הדפדפן' });
+      await gate(base, false).catch(() => {});
+      return false;
+    }
+    await away();
+  }
   if (!cfg || !cfg.csrf_token) { await put({ state: back, note: 'אין חיבור לפורום' }); return false; }
   if (Number(cfg.uid) !== Number(job.uid)) {
     await put({ state: back, note: cfg.uid > 0 ? 'מחובר עכשיו חשבון אחר' : 'צריך להתחבר לפורום' });
     return false;
   }
+
+  const wait4 = note => put({ state: push ? 'wait' : back, push, note });
+  if (job.syn && !job.tried && !myTurn(job)) { await wait4(job.note || ''); return false; }
 
   const sent = (url, note) => end({ state: 'sent', url, note: note || '', sentAt: Date.now(), data: null, form: null, orig: null });
   const doubt = () => end({ state: 'unknown', note: '' });
@@ -243,7 +306,17 @@ async function run(base, id) {
       if (p) { await sent(`${base}/post/${p.pid}`); return false; }
       if (p === null) { await put({ state: back, note: 'לא הצלחתי לבדוק אם כבר נשלח' }); return false; }
     }
+    if (job.syn && !job.tried) {
+      const e = await elsewhere(job);
+      if (e === null) { await wait4('לא הצלחתי לבדוק אם כבר נשלח'); return false; }
+      if (e.same) { await sent(`${base}/post/${e.same.pid}`); return false; }
+      if ((e.old || e.other) && was !== 'unknown') {
+        await end({ state: 'unknown', note: e.old ? 'גרסה קודמת של הפוסט כבר פורסמה' : 'כשהמחשב היה כבוי פורסם פוסט שלך באותו מקום, אולי ממחשב אחר' });
+        return false;
+      }
+    }
   }
+  if (job.syn && !myTurn(job)) { await wait4(job.note || ''); return false; } // הבדיקות התארכו
 
   // נרשם לפני השליחה, כדי שניסיון שנקטע לא יישלח פעמיים
   const mine = await change(base, id, j =>
@@ -256,7 +329,7 @@ async function run(base, id) {
       credentials: 'include',
       headers: { 'content-type': 'application/json; charset=utf-8', 'x-csrf-token': cfg.csrf_token },
       body: JSON.stringify(job.data.title ? { ...job.data, title: once(job.data.title) } : job.data),
-      signal: AbortSignal.timeout(MIN),
+      signal: AbortSignal.timeout(job.syn ? 35e3 : MIN),
     });
     body = await res.json();
   } catch (e) { body = null; }
@@ -297,6 +370,7 @@ async function tick(base) {
     if (j.state === 'sent' && now - j.sentAt > 48 * 60 * MIN) await change(j.base, j.id, () => null);
   }
   for (const j of jobs) {
+    if (j.state === 'editing' && !j.seen && j.syn && now - j.syn.m > 180 * MIN) await change(j.base, j.id, x => (x.state === 'editing' && !x.seen ? restore(x) : undefined)); // נפתח במחשב אחר ונשכח
     if (j.state === 'editing' && now - j.seen > AWAY) await change(j.base, j.id, x => (x.state === 'editing' && x.seen === j.seen ? restore(x) : undefined));
   }
   // לכל היותר פוסט אחד לכל פורום בכל סיבוב, ולא צמוד לפוסט שלשונית אחרת שולחת או שלחה עכשיו
@@ -304,8 +378,8 @@ async function tick(base) {
   for (const j of jobs) if (j.gap) gap[j.base] = Math.max(gap[j.base] || 0, j.gap + 1500);
   const did = new Set(jobs.filter(j => busy(j) || (j.slow && j.hold > now) || (j.state === 'sent' && now - j.sentAt < (gap[j.base] || 12e3))).map(j => j.base));
   const due = queueOf(jobs, now);
-  for (const j of due) if (!did.has(j.base) && await run(j.base, j.id)) did.add(j.base);
-  return due.some(j => did.has(j.base)); // התור זז: חוזרים בעוד רגע. אין חיבור וכדומה: בקצב הרגיל
+  for (const j of due) if (!did.has(j.base) && (j.tried || myTurn(j)) && await run(j.base, j.id)) did.add(j.base);
+  return due.some(j => did.has(j.base) || !myTurn(j) || now - gates.get(j.base) < 2 * MIN); // התור זז: חוזרים בעוד רגע. אין חיבור וכדומה: בקצב הרגיל
 }
 
 const ops = {
@@ -350,6 +424,7 @@ if (typeof document === 'undefined') {
   const arm = async () => {
     const jobs = (await all()).filter(j => ['wait', 'sending', 'editing'].includes(j.state));
     if (!jobs.length) return chrome.alarms.clear('later');
+    if (SYN.on && SYN.devs.length > 1 && jobs.some(j => j.syn)) return chrome.alarms.create('later', { delayInMinutes: 0.5, periodInMinutes: 0.5 });
     const next = Math.min(...jobs.map(j => (j.state === 'editing' ? j.seen + AWAY : j.at)));
     return chrome.alarms.create('later', { when: Math.max(Date.now() + 30e3, next), periodInMinutes: 1 });
   };
@@ -365,18 +440,196 @@ if (typeof document === 'undefined') {
     chrome.notifications.create(j.url || j.base + '/#' + j.id, { type: 'basic', iconUrl: await png().catch(() => ICON), title, message: j.title + (more ? '\n' + more : '') });
   };
   chrome.notifications.onClicked.addListener(url => { chrome.tabs.create({ url }); chrome.notifications.clear(url); });
+  /* ---------- סנכרון דרך חשבון הדפדפן ----------
+     כל מחשב כותב רק מפתחות משלו: v = מה הוא יודע על הפוסט, c = חלקי התוכן של גרסה שנשמרה בו. כך שני מחשבים לא דורסים זה את זה.
+     r = מספר הגרסה. t,o = מי אחראי לשלוח: רק האחראי הנוכחי יכול להעביר את האחריות הלאה. */
+  const cloud = chrome.storage.sync;
+  const OVER = ['sent', 'gone'];
+  const KEEP = ['uid', 'slug', 'route', 'data', 'form', 'orig', 'title', 'at', 'state', 'push', 'prev', 'born', 'from', 'olds', 'note', 'tried'];
+  const body64 = b => { let t = ''; for (let i = 0; i < b.length; i += 8192) t += String.fromCharCode(...b.subarray(i, i + 8192)); return btoa(t); };
+  const pack = async o => body64(new Uint8Array(await new Response(new Blob([JSON.stringify(o)]).stream().pipeThrough(new CompressionStream('deflate-raw'))).arrayBuffer()));
+  const unpack = async t => JSON.parse(await new Response(new Blob([Uint8Array.from(atob(t), c => c.charCodeAt(0))]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text());
+  const ess = j => hash(JSON.stringify([j.state, j.at, j.title, j.data, j.push ? j.push.t : 0]));
+  const newer = (a, b) => (OVER.indexOf(a.s) === 0) - (OVER.indexOf(b.s) === 0) || a.r - b.r || a.m - b.m || (a.a > b.a ? 1 : a.a < b.a ? -1 : 0);
+  const tellOnce = async (id, dev, v, box) => { // קורא תוכן של גרסה. null כשעוד לא הגיעו כל החלקים
+    let t = '';
+    for (let i = 0; i < v.p; i++) { const c = box[`c|${dev}|${id}|${i}`]; if (!c || !c.startsWith(v.r + '|')) return null; t += c.slice(String(v.r).length + 1); }
+    try { return v.p ? await unpack(t) : null; } catch (e) { return null; }
+  };
+  // תיקון שלא נכנס לפוסט המסונכרן נשאר כאן בלי שעה, כדי שהטקסט לא יאבד
+  const spare = async (j, note) => {
+    const x = { ...j, id: crypto.randomUUID(), state: 'held', at: 0, push: null, syn: null, olds: [], tried: 0, note };
+    await putNew(x); await copy(x.base, x.id, x);
+  };
+  const syncOnce = async () => {
+    const now = Date.now(), saved = await chrome.storage.local.get(['sync', 'alive', 'gap']);
+    SYN.on = !!saved.sync; SYN.dev = saved.sync ? saved.sync.dev : ''; SYN.gap = saved.gap || null;
+    if (!SYN.on) { SYN.devs = []; return; }
+    if (!saved.alive || now - saved.alive > 3 * MIN) { SYN.gap = { from: saved.alive || 0, to: now }; await chrome.storage.local.set({ gap: SYN.gap }); }
+    if (!(self.navigator && navigator.onLine === false)) await chrome.storage.local.set({ alive: now }); // בלי רשת גם הסנכרון לא מגיע
+    const me = SYN.dev, box = await cloud.get(null), set = {}, drop = [];
+    if (!box['d|' + me] || now - box['d|' + me] > 6 * 60 * MIN) set['d|' + me] = box['d|' + me] = now;
+    SYN.devs = Object.keys(box).filter(k => k.startsWith('d|') && now - box[k] < 45 * 1440 * MIN).map(k => k.slice(2)).sort();
+    const views = {}, parts = {};
+    for (const [k, v] of Object.entries(box)) {
+      const [kind, dev, ...rest] = k.split('|');
+      if (kind === 'v') (views[rest.join('|')] ||= {})[dev] = v;
+      if (kind === 'c' && dev === me) (parts[rest[0]] ||= []).push(k);
+    }
+    const here = new Map((await all()).map(j => [j.id, j]));
+    let used = JSON.stringify(box).length;
+    SYN.err = '';
+    for (const id of new Set([...Object.keys(views), ...here.keys()])) {
+      const V = { ...views[id] }, L = here.get(id);
+      if (L && (L.state === 'moving' || L.state === 'sending')) { SYN.own.set(id, holderOf(V, me)); continue; }
+      let mine = V[me];
+      const top = () => Object.values(V).reduce((a, b) => (!a || newer(b, a) > 0 ? b : a), null);
+      const write = v => { mine = V[me] = v; set[`v|${me}|${id}`] = v; };
+      const clear = keep => drop.push(...(parts[id] || []).filter(k => !keep.has(k)));
+      const next = () => ((top() || {}).r || 0) + 1;
+      const tok = tokenOf(V) || { t: 1, o: me };
+      if (!L && mine && !OVER.includes(mine.s)) { // בוטל כאן
+        write({ r: next(), m: now, a: me, s: 'gone', p: 0, ...tok }); clear(new Set());
+      } else if (L && (!L.syn || ess(L) !== L.syn.h) && !(L.state === 'sent' && !mine) && !(L.big && L.big === ess(L))) { // נשמר או השתנה כאן
+        const r = next(), ch = L.data ? hash(L.data.content.trim()) : '', old = L.syn && L.syn.ch;
+        const olds = old && ch && old !== ch ? [...(L.olds || []), old].slice(-12) : L.olds || [];
+        const full = { ...L, from: L.from || me, olds }, bits = [];
+        if (L.state !== 'sent') {
+          const o = {}; for (const k of KEEP) if (full[k] !== undefined) o[k] = full[k];
+          const t = await pack({ ...o, base: L.base });
+          for (let i = 0; i < t.length; i += 7e3) bits.push(t.slice(i, i + 7e3));
+        }
+        const size = bits.reduce((n, x) => n + x.length + 60, 200), big = size + used > 98e3 || size > 60e3;
+        const ok = await change(L.base, id, x => (ess(x) !== ess(L) || x.state === 'sending' ? undefined :
+          big ? (y => ({ ...y, syn: null, big: ess(y) }))(tok.o === me ? x : { ...x, state: 'held', at: 0, push: null, note: 'הפוסט גדול מדי לסנכרון. קבע לו שעה מחדש במחשב הזה' }) : { ...x, from: full.from, olds, big: null, syn: { r, m: now, a: me, h: ess(x), ch } }));
+        if (!ok) continue; // השתנה בדיוק עכשיו. בסיבוב הבא
+        if (big) { if (mine && mine.s !== 'gone') write({ r, m: now, a: me, s: 'gone', p: 0, ...tok }); clear(new Set()); continue; }
+        used += size;
+        const keys = bits.map((x, i) => { const k = `c|${me}|${id}|${i}`; set[k] = r + '|' + x; return k; });
+        clear(new Set(keys));
+        write({ r, m: now, a: me, s: L.state, p: bits.length, u: L.url || '', c: L.state === 'sent' ? (L.syn && L.syn.ch) || '' : '', ...tok });
+      }
+      const best = top();
+      if (best && best.a !== me && (!mine || newer(best, mine) > 0)) { // השתנה במחשב אחר
+        const seen = p => ({ r: best.r, m: best.m, a: best.a, s: best.s, p: 0, u: best.u || '', c: best.c || '', ...(tok.o === me && !OVER.includes(best.s) ? { t: tok.t + 1, o: best.a } : tok), ...p });
+        const mineOnly = L && L.syn && L.syn.a === me && L.data; // הגרסה שכאן נכתבה כאן
+        if (OVER.includes(best.s)) {
+          if (L) {
+            const ok = await change(L.base, id, x => {
+              if (x.state === 'sending') return undefined;
+              if (best.s === 'gone') return null;
+              const n = { ...x, state: 'sent', url: best.u, note: '', sentAt: best.m, data: null, form: null, orig: null, push: null, tried: 0 };
+              return { ...n, syn: { r: best.r, m: best.m, a: best.a, h: ess(n) } };
+            });
+            if (!ok) continue;
+            if (mineOnly && best.s === 'sent' && best.c && best.c !== L.syn.ch) await spare(L, 'הפוסט נשלח ממחשב אחר לפני התיקון הזה');
+          }
+          if (L || mine) write(seen());
+          clear(new Set());
+        } else {
+          const o = await tellOnce(id, best.a, views[id][best.a] || best, box);
+          if (!o || (views[id][best.a] || {}).r !== best.r) { SYN.own.set(id, holderOf(V, me)); continue; }
+          const rec = { ...o, id, lease: 0, hold: 0, again: 0, slow: 0 };
+          rec.syn = { r: best.r, m: best.m, a: best.a, h: ess(rec), ch: rec.data ? hash(rec.data.content.trim()) : '' };
+          const ok = L ? await change(L.base, id, x => (x.state === 'sending' ? undefined : rec)) : await putNew(rec) && (await copy(rec.base, id, rec), true);
+          if (!ok) continue;
+          if (mineOnly && L.syn.r >= best.r && L.syn.ch !== rec.syn.ch) await spare(L, 'גרסה שנשמרה במחשב הזה. במחשב אחר נשמרה גרסה אחרת');
+          write(seen()); clear(new Set());
+        }
+      }
+      // סיימו כולם: אפשר לפנות מקום
+      const vs = Object.values(V);
+      if (mine && vs.every(v => OVER.includes(v.s)) && now - Math.max(...vs.map(v => v.m)) > 2 * 1440 * MIN && !here.get(id)) { delete set[`v|${me}|${id}`]; if (box[`v|${me}|${id}`]) drop.push(`v|${me}|${id}`); }
+      SYN.own.set(id, holderOf(V, me));
+    }
+    try {
+      if (drop.length) await cloud.remove(drop.filter(k => !(k in set)));
+      if (Object.keys(set).length) await cloud.set(set);
+    } catch (e) { SYN.err = 'הסנכרון נכשל, והפוסטים שמורים במחשב הזה: ' + e.message; }
+  };
+  const tokenOf = V => Object.values(V).reduce((a, b) => (b.o && (!a || b.t > a.t) ? { t: b.t, o: b.o } : a), null);
+  const holderOf = (V, me) => (tokenOf(V) || { o: me }).o;
+  away = async () => { // אין קשר לפורום: גם שינויים מהמחשב השני לא הגיעו, וצריך להמתין להם כשהקשר חוזר
+    if (!SYN.on) return;
+    const now = Date.now(), g = SYN.gap;
+    SYN.gap = { from: g && now - g.to < 3 * MIN ? g.from : now - MIN, to: now };
+    await chrome.storage.local.set({ gap: SYN.gap });
+  };
+  /* ---------- אימות דפדפן: פותחים את הפורום בלשונית רקע, והוא מאמת כמו בכניסה רגילה. לא נוגעים במסך האימות ---------- */
+  gate = async (base, passed) => {
+    const { tabs = {} } = await chrome.storage.local.get('tabs'), t = tabs[base], now = Date.now();
+    const tab = t && await chrome.tabs.get(t.id).catch(() => null);
+    const save = async v => { if (v) tabs[base] = v; else delete tabs[base]; await chrome.storage.local.set({ tabs }); };
+    if (passed) {
+      if (tab && !tab.active) await chrome.tabs.remove(t.id).catch(() => {}); // רק את שלנו, ולא אם עברת אליה
+      if (t) await save(null);
+    } else if (tab ? now - t.at > 75e3 && !t.told : t && now - t.at < 60 * MIN && !t.told) {
+      await save({ ...t, told: true });
+      chrome.notifications.create(base + '/', { type: 'basic', iconUrl: await png().catch(() => ICON), title: 'הפורום מבקש אימות', message: 'יש פוסט שמחכה לשליחה. לחץ כאן, עבור את האימות, והוא יצא לבד' });
+    } else if (!tab && !(t && now - t.at < 60 * MIN)) {
+      const url = base + '/';
+      const made = await chrome.tabs.create({ url, active: false }).catch(async () => (await chrome.windows.create({ url, focused: false, state: 'minimized' })).tabs[0]);
+      await save({ id: made.id, at: now });
+    }
+  };
+  // הרקע נעצר לפעמים באמצע: מי שנפתחה לפני כן לא נשארת פתוחה סתם
+  chrome.storage.local.get('tabs').then(({ tabs = {} }) => { for (const b of Object.keys(tabs)) gates.set(b, tabs[b].at); });
+  let running = null, more = false;
+  const sync = () => {
+    if (running) { more = true; return running; }
+    running = (async () => { do { more = false; await syncOnce(); } while (more); })().catch(e => { SYN.err = String(e.message); console.warn('nb-later', e); }).finally(() => { running = null; });
+    return running;
+  };
+  const plainList = ops.list;
+  Object.assign(ops, {
+    list: async base => { await sync(); return (await plainList(base)).map(j => (j.syn ? { ...j, away: j.from !== SYN.dev, own: SYN.own.get(j.id) === SYN.dev, multi: SYN.devs.length > 1 } : j)); },
+    syncInfo: async () => ({ on: SYN.on, devs: SYN.devs.length, err: SYN.err }),
+    syncOn: async () => {
+      if (!(await chrome.storage.local.get('sync')).sync) await chrome.storage.local.set({ sync: { dev: crypto.randomUUID().slice(0, 8) }, alive: Date.now() });
+      return true;
+    },
+    // פוסט שהמחשב הזה אחראי עליו נשאר כאן ויורד מהאחרים. השאר יורדים מכאן
+    syncOff: async () => {
+      await sync();
+      const me = SYN.dev, box = await cloud.get(null), set = {}, drop = ['d|' + me];
+      for (const j of await all()) {
+        const v = box[`v|${me}|${j.id}`];
+        if (!j.syn || !v || OVER.includes(v.s)) continue;
+        if (SYN.own.get(j.id) === me) { set[`v|${me}|${j.id}`] = { ...v, r: v.r + 1, m: Date.now(), a: me, s: 'gone', p: 0 }; await change(j.base, j.id, x => ({ ...x, syn: null })); } else if (v.a === me) await change(j.base, j.id, x => ({ ...x, syn: null, state: 'held', at: 0, push: null, note: 'הסנכרון כובה לפני שהמחשב השני קיבל את השינוי' }));
+        else { await change(j.base, j.id, () => null); drop.push(`v|${me}|${j.id}`); }
+      }
+      for (const k of Object.keys(box)) if (k.startsWith(`c|${me}|`) && set[`v|${me}|${k.split('|')[2]}`]) drop.push(k);
+      if (Object.keys(set).length) await cloud.set(set);
+      await cloud.remove(drop);
+      await chrome.storage.local.remove(['sync', 'gap']);
+      return true;
+    },
+  });
   let going = false;
   const go = async () => {
     if (going) return;
     going = true;
-    try { for (let i = 0; i < 60; i++) { await heal().catch(() => {}); if (!await tick()) break; await new Promise(f => setTimeout(f, 3000)); } } finally { going = false; await arm(); }
+    try {
+      for (let i = 0; i < 60; i++) {
+        await heal().catch(() => {});
+        await sync();
+        const more = await tick();
+        await sync();
+        if (!more) break;
+        await new Promise(f => setTimeout(f, 3000));
+      }
+    } finally { going = false; await arm(); }
   };
+  chrome.storage.onChanged.addListener((c, area) => { if (area === 'sync' && Object.keys(c).some(k => !k.includes(`|${SYN.dev || '-'}`))) sync().then(arm); });
   chrome.alarms.onAlarm.addListener(go);
   chrome.runtime.onStartup.addListener(go);
   chrome.runtime.onInstalled.addListener(go);
   chrome.runtime.onMessage.addListener((m, from, answer) => {
     if (from.id !== chrome.runtime.id || !Object.hasOwn(ops, m.op) || new URL(m.base).origin !== new URL(from.url).origin) return;
-    ops[m.op](m.base, ...m.args).then(async ok => { if (m.op !== 'list') await arm(); answer({ ok }); if (m.op === 'now') go(); }, e => answer({ err: String(e) }));
+    ops[m.op](m.base, ...m.args).then(async ok => {
+      if (!['list', 'kept', 'syncInfo'].includes(m.op)) { await sync(); await arm(); }
+      answer({ ok }); if (m.op === 'now') go();
+    }, e => answer({ err: String(e) }));
     return true;
   });
   return;
@@ -384,13 +637,37 @@ if (typeof document === 'undefined') {
 
 /* ---------- תוסף: גשר בין הדף לרקע ---------- */
 if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id && chrome.runtime.getManifest) {
-  document.documentElement.dataset.nbLater = 'ext';
+  // גרסה קודמת של התוסף, עם מזהה אחר, מותקנת לצד זו: היא עונה ל-ask, ואנחנו מעבירים ממנה את הממתינים
+  const root = document.documentElement;
+  let old = !!root.dataset.nbLater;
+  root.dataset.nbLater = 'ext'; root.dataset.nbLaterAsk = 'ask2';
+  new MutationObserver(() => { old = true; }).observe(root, { attributes: true, attributeFilter: ['data-nb-later'] });
+  const bg = async m => { try { return await chrome.runtime.sendMessage(m) || { err: 'אין תשובה מהתוסף' }; } catch (x) { return { err: 'התוסף עודכן. רענן את הדף' }; } };
+  const asked = new Map();
   W.addEventListener('message', async e => {
-    if (e.source !== W || !e.data || e.data.nbLater !== 'ask') return;
-    let r;
-    try { r = await chrome.runtime.sendMessage({ op: e.data.op, base: e.data.base, args: e.data.args }); } catch (x) { r = { err: 'התוסף עודכן. רענן את הדף' }; }
-    W.postMessage({ nbLater: 'answer', n: e.data.n, r: r || { err: 'אין תשובה מהתוסף' } }, location.origin);
+    if (e.source !== W || !e.data) return;
+    if (e.data.nbLater === 'answer' && asked.has(e.data.n)) { asked.get(e.data.n)(e.data.r); asked.delete(e.data.n); return; }
+    if (e.data.nbLater !== 'ask2' && (e.data.nbLater !== 'ask' || old)) return;
+    W.postMessage({ nbLater: 'answer', n: e.data.n, r: await bg({ op: e.data.op, base: e.data.base, args: e.data.args }) }, location.origin);
   });
+  const base = location.origin + (location.hostname === 'otzaria.org' ? '/forum' : root.dataset.nbLaterBase || '');
+  const askOld = (op, ...args) => new Promise((ok, no) => {
+    const n = 'm' + crypto.randomUUID();
+    asked.set(n, r => (r && !r.err ? ok(r.ok) : no(new Error(r && r.err))));
+    setTimeout(() => { if (asked.delete(n)) no(new Error('time')); }, 8000);
+    W.postMessage({ nbLater: 'ask', n, op, base, args }, location.origin);
+  });
+  const fetchOld = async () => {
+    if (!old) return;
+    for (const j of await askOld('list')) {
+      if (['sent', 'editing', 'moving', 'sending'].includes(j.state)) continue;
+      const add = await bg({ op: 'add', base, args: [{ ...j, hold: Date.now() + MIN, check: j.born || 1 }] });
+      if (add.err) return;
+      if (!await askOld('del', j.id)) await bg({ op: 'del', base, args: [j.id] }); // בדיוק נשלח שם
+    }
+  };
+  for (const t of [1500, 15e3]) setTimeout(() => fetchOld().catch(() => {}), t);
+  setInterval(() => fetchOld().catch(() => {}), MIN);
   return;
 }
 
@@ -419,7 +696,7 @@ function page() {
   }
   const be = (op, ...args) => (!ext ? ops[op](base, ...args) : new Promise((ok, no) => {
     waits.set(++n, [ok, no]);
-    W.postMessage({ nbLater: 'ask', n, op, base, args }, location.origin);
+    W.postMessage({ nbLater: document.documentElement.dataset.nbLaterAsk || 'ask', n, op, base, args }, location.origin);
   }));
 
   /* ----- תצוגה ----- */
@@ -466,6 +743,7 @@ function page() {
     input,textarea{display:block;width:100%;border:1px solid var(--line);border-radius:8px;padding:9px 11px;font-size:15px;line-height:1.5;font-weight:400;background:var(--bg);color:var(--ink);margin-top:5px}
     input[type=datetime-local]{width:auto;max-width:100%}textarea{min-height:min(260px,36vh);resize:vertical}
     .none{text-align:center;color:var(--mute);padding:34px 10px}.none svg{width:42px;height:42px;opacity:.6}.none b{display:block;color:var(--ink);font-size:17px;margin:8px 0 2px}
+    .sync{display:flex;gap:12px;align-items:center;justify-content:space-between;margin-top:18px;padding-top:14px;border-top:1px solid var(--line);font-size:14px}
     .toast{position:fixed;bottom:24px;left:24px;z-index:99999;background:#222;color:#fff;border-radius:10px;padding:12px 18px;max-width:min(420px,88vw);box-shadow:0 6px 24px #0006}
     @media(max-width:480px){.quick{grid-template-columns:repeat(2,minmax(0,1fr))}.job{grid-template-columns:minmax(0,1fr);gap:8px}.at{display:flex;gap:8px;align-items:baseline;justify-self:start;padding:3px 12px}.body{padding:12px}}
   ` }));
@@ -600,7 +878,8 @@ function page() {
   // others: של חשבון אחר, או שאף אחד לא מחובר. מוצגים, כדי שלא ייראו כאילו נעלמו
   const load = async () => {
     const list = (await be('list')).sort((a, b) => a.at - b.at);
-    return { jobs: list.filter(mine), others: list.filter(j => !mine(j) && j.state !== 'sent'), soon: soon.filter(j => j.state !== 'sent' && !list.some(x => x.id === j.id)) };
+    const info = document.documentElement.dataset.nbLaterAsk ? await be('syncInfo') : null;
+    return { info, jobs: list.filter(mine), others: list.filter(j => !mine(j) && j.state !== 'sent'), soon: soon.filter(j => j.state !== 'sent' && !list.some(x => x.id === j.id)) };
   };
   const BAD = ['failed', 'late', 'unknown', 'changed'];
   let panel, awake;
@@ -622,7 +901,7 @@ function page() {
     try { draw(await load()); } catch (e) { panel.append(e.message); }
   }
   function draw(got) {
-    const p = panel, { jobs, others, soon: early } = got;
+    const p = panel, { jobs, others, soon: early, info } = got;
     p.editing = false; p.key = JSON.stringify(got);
     const act = (text, fn, cls) => h('button', { type: 'button', textContent: text, className: 'b ' + (cls || ''), onclick: async e => {
       const b = e.currentTarget;
@@ -635,6 +914,10 @@ function page() {
     const turn = j => {
       const i = line1.indexOf(j);
       if (j.state === 'sending') return 'בשליחה עכשיו';
+      if (j.syn && j.multi && j.state === 'wait') {
+        if (!j.own) return i < 0 ? 'יישלח מהמחשב שבו הוא נשמר לאחרונה. אם הוא כבוי, יישלח מכאן כמה דקות אחרי השעה' : 'אמור לצאת עכשיו מהמחשב השני. אם לא יצא, יישלח מכאן תוך כרבע שעה';
+        if (i === 0 && Date.now() > j.at + 4 * MIN) return 'בודק שלא יצא ממחשב אחר, ויוצא לבד תוך כמה דקות';
+      }
       if (i < 0) return j.state === 'wait' && j.hold > Date.now() ? `ינסה שוב לבד ב-${clock(j.hold)}` : '';
       if (j.note) return 'מחכה, ויוצא לבד';
       return i === 0 ? 'הבא בתור, יוצא לבד בעוד רגע' : `מספר ${i + 1} בתור, יוצא לבד`;
@@ -668,7 +951,7 @@ function page() {
           }, 'quiet'));
       }
       return h('div', { className: 'job' + (bad ? ' warn' : '') }, t ? h('div', { className: 'at' }, h('b', { textContent: clock(t) }), h('span', { textContent: date(t) })) : h('div', { className: 'at' }, h('span', { textContent: 'בלי שעה' })),
-        h('div', {}, h('div', { className: 'kind', textContent: (isEdit(j) ? 'תיקון לפוסט קיים' : j.route === '/topics' ? 'נושא חדש' : 'תגובה בנושא') + (shut === true ? ', בחשבון ' + j.slug : '') }), h('div', { className: 'title', textContent: j.title }),
+        h('div', {}, h('div', { className: 'kind', textContent: (isEdit(j) ? 'תיקון לפוסט קיים' : j.route === '/topics' ? 'נושא חדש' : 'תגובה בנושא') + (shut === true ? ', בחשבון ' + j.slug : '') + (j.away ? ', נכתב במחשב אחר' : '') + (j.big ? ', גדול מדי לסנכרון ונשמר רק במחשב הזה' : '') }), h('div', { className: 'title', textContent: j.title }),
           j.data && shut !== true && h('div', { className: 'text', textContent: clean(j.data.content) }),
           state || j.note ? h('div', { className: 'state ' + (bad ? 'bad' : j.state === 'sent' ? 'good' : ''), textContent: [state, j.note].filter(Boolean).join('. ') }) : null, row));
     };
@@ -678,6 +961,16 @@ function page() {
     const body = h('div', { className: 'body' }, ...part('דורשים החלטה שלך', bad), ...part(line1.length > 1 ? 'יוצאים עכשיו לבד, אחד אחרי השני' : 'יוצא עכשיו לבד', line1), ...part('מתוזמנים', open), ...part('בלי שעה, יישלחו רק כשתבחר', held), ...part('נשלחו', sent),
       ...part('בגיבוי, חוזרים לרשימה בעוד רגע', early, true), ...part(W.app.user.uid > 0 ? 'נשמרו בחשבון אחר' : 'צריך להתחבר לפורום כדי שיישלחו', others, true),
       jobs.length + others.length + early.length ? null : h('div', { className: 'none', innerHTML: CLOCK }, h('b', { textContent: 'אין פוסטים ממתינים' }), 'בחץ שליד "שליחה" בוחרים "שליחה מאוחר יותר".'));
+    if (info) {
+      const n = info.devs - 1;
+      body.append(h('div', { className: 'sync' }, h('div', {}, h('b', { textContent: 'סנכרון בין מחשבים: ' + (info.on ? 'פועל' : 'כבוי') }),
+        h('div', { className: 'kind', textContent: info.err || (!info.on ? 'הפוסטים הממתינים יישמרו גם בחשבון הדפדפן שלך, ויופיעו במחשב השני. מפעילים בכל מחשב.' :
+          n > 0 ? (n === 1 ? 'מחובר למחשב אחד נוסף' : `מחובר לעוד ${n} מחשבים`) : 'עוד לא נמצא מחשב נוסף. הפעל סנכרון גם שם, באותו חשבון דפדפן') })),
+      act(info.on ? 'כיבוי' : 'הפעלה', async b => {
+        if (info.on && !b.sure) { b.sure = true; b.textContent = 'לכבות? פוסטים מהמחשב השני יוסרו מכאן'; return; }
+        await be(info.on ? 'syncOff' : 'syncOn'); await refresh();
+      })));
+    }
     p.replaceChildren(head(p, 'ממתינים לשליחה', bad.length + line1.length + open.length + held.length), body);
     body.scrollTop = at;
   }
@@ -966,6 +1259,17 @@ function page() {
     const [t, more] = said(j);
     toast(`${t}: ${j.title}${more ? '. ' + more : ''}`, 15e3);
     if (W.Notification && W.Notification.permission === 'granted') { try { new W.Notification(t, { body: j.title }); } catch (e) { /* אין הודעות */ } }
+  };
+  // לשונית שעמדה פתוחה שעות: רענון מעביר את האימות. רק כשהיא ברקע, ואין בה שום טקסט שנכתב
+  gate = async (b, passed) => {
+    const KEY = 'nb-later-reload';
+    if (passed) return;
+    const busyPage = !document.hidden || linked.size || (panel && panel.isConnected) || document.querySelector('.composer') ||
+      [...document.querySelectorAll('textarea,[contenteditable="true"]')].some(x => (x.value || x.textContent || '').trim());
+    if (busyPage) { if (Date.now() - gates.get(b) < 20e3) toast('הפורום מבקש לאמת את הדפדפן. רענן את הדף, והפוסט יצא לבד', 15e3); return; }
+    if (Date.now() - (Number(sessionStorage.getItem(KEY)) || 0) < 30 * MIN) return;
+    sessionStorage.setItem(KEY, Date.now());
+    location.reload();
   };
   const move = async () => { // מי שעבר מהסקריפט לתוסף: הממתינים עוברים איתו, ונמחקים כאן רק אחרי שהגיעו
     for (const j of await all(base)) {

@@ -1,13 +1,45 @@
 {
   "manifest_version": 3,
   "name": "שליחה מאוחר יותר - פורומי נודביבי",
-  "version": "1.6",
+  "version": "1.7",
   "minimum_chrome_version": "120",
-  "permissions": ["alarms", "notifications", "storage"],
-  "host_permissions": ["https://mitmachim.top/*", "https://otzaria.org/*", "https://diy-il.forum/*"],
-  "background": { "service_worker": "later.js" },
+  "permissions": [
+    "alarms",
+    "notifications",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://mitmachim.top/*",
+    "https://otzaria.org/*",
+    "https://diy-il.forum/*"
+  ],
+  "background": {
+    "service_worker": "later.js"
+  },
   "content_scripts": [
-    { "matches": ["https://mitmachim.top/*", "https://otzaria.org/forum*", "https://diy-il.forum/*"], "js": ["later.js"], "run_at": "document_start" },
-    { "matches": ["https://mitmachim.top/*", "https://otzaria.org/forum*", "https://diy-il.forum/*"], "js": ["later.js"], "run_at": "document_idle", "world": "MAIN" }
-  ]
+    {
+      "matches": [
+        "https://mitmachim.top/*",
+        "https://otzaria.org/forum*",
+        "https://diy-il.forum/*"
+      ],
+      "js": [
+        "later.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://mitmachim.top/*",
+        "https://otzaria.org/forum*",
+        "https://diy-il.forum/*"
+      ],
+      "js": [
+        "later.js"
+      ],
+      "run_at": "document_idle",
+      "world": "MAIN"
+    }
+  ],
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6iOG/xZFubL+vYf2G1pboJc7Zd3f4R0l1ffLR27rB/aQI+LL/n6Pafnjntvf+Fj83WTjfrUTjPFPeZN6QAMLmsH8VnpEuPH9myfDDQ9byXh9kefS1ZCVN1VcPQc4Vdmcjr536+FvgWm1eMDYzNBite12ONTLNie5kE57e+TgwLijPGRWaR3Mr9/L8/rTm3FBG2f/Ed6KdZv2h46gTjWvHzhPKNB6lnOyf4IwL8/5g+dWDl7CjM2PEFRykHLzuyO9OENLngkGDMvN0wPAf+7PmoYvrKOIvabkCbfUEKmO3uvTg4IhlJ9dJE29Oy94PYpRcFGxe1q3b1zqz1HWmj4JMwIDAQAB"
 }
